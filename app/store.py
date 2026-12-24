@@ -3,11 +3,11 @@
 DATA_DIR/skills/<name>/
   meta.json        owner, latest version, the approved version, retired
   v0001/           the skill's files as published, never changed
-  v0001.json       who published it, when, the note, checksums, what the checks found, and its review
+  v0001.json       who published it, when, the note, checksums, what the checks found, and whether it was revoked
   feedback.jsonl   what agents reported after using it
 
-Nothing is ever overwritten or deleted. A version starts as pending; other agents only ever see the
-highest approved one. Only a person can approve, reject, revoke or retire (see server.py).
+Nothing is ever overwritten or deleted. Published means shared: other agents get the highest version that is
+"approved", the word on disk for shared. Only a person can revoke, restore or retire (see server.py).
 """
 import difflib
 import hashlib
@@ -73,16 +73,16 @@ def words(text):
     return {w for w in WORD.findall((text or "").lower()) if w not in STOP}
 
 
-def clean_files(files):
-    """Check what an agent sent. Returns ({path: bytes}, frontmatter). Text only: what cannot be read cannot be reviewed."""
-    if not isinstance(files, dict) or not files:
-        raise ValueError("files: an object of relative path to text content, with SKILL.md at the top")
+def clean_text_files(files, limit=MAX_TOTAL):
+    """Check files an agent sent: {path: bytes}. Text only: what cannot be read cannot be judged."""
+    if not isinstance(files, dict):
+        raise ValueError("files: an object of relative path to text content")
     if len(files) > MAX_FILES:
         raise ValueError(f"{len(files)} files; the limit is {MAX_FILES}")
     out, total = {}, 0
     for path, content in files.items():
         parts = str(path).split("/")
-        if len(parts) > MAX_DEPTH or not all(SEGMENT.match(p) for p in parts):
+        if len(parts) > MAX_DEPTH or not all(SEGMENT.fullmatch(p) for p in parts):
             raise ValueError(f"file {path!r}: a relative path of letters, digits and . _ - (no .. and no hidden files)")
         if not isinstance(content, (str, bytes)):
             raise ValueError(f"file {path}: content must be text")
@@ -90,22 +90,33 @@ def clean_files(files):
             data = content.encode("utf-8") if isinstance(content, str) else content
             data.decode("utf-8")
         except UnicodeError:
-            raise ValueError(f"file {path}: not valid UTF-8. Skills are text only, so that a person can review them") from None
+            raise ValueError(f"file {path}: not valid UTF-8. Text only, so that it can be read") from None
         if b"\0" in data:
-            raise ValueError(f"file {path}: binary content. Skills are text only, so that a person can review them")
+            raise ValueError(f"file {path}: binary content. Text only, so that it can be read")
         if len(data) > MAX_FILE:
             raise ValueError(f"file {path}: {len(data)} bytes; the limit is {MAX_FILE}")
         total += len(data)
         out["/".join(parts)] = data
-    if total > MAX_TOTAL:
-        raise ValueError(f"{total} bytes in all; the limit is {MAX_TOTAL}")
+    if total > limit:
+        raise ValueError(f"{total} bytes in all; the limit is {limit}")
+    for path in out:
+        if any(other.startswith(path + "/") for other in out):
+            raise ValueError(f"file {path!r} is also a folder in the same upload")
+    return out
+
+
+def clean_files(files):
+    """Check a skill an agent sent. Returns ({path: bytes}, frontmatter)."""
+    if not isinstance(files, dict) or not files:
+        raise ValueError("files: an object of relative path to text content, with SKILL.md at the top")
+    out = clean_text_files(files)
     if "SKILL.md" not in out:
         raise ValueError("SKILL.md is missing: it goes at the top, with name and description in its frontmatter")
     fm = frontmatter(out["SKILL.md"].decode("utf-8"))
     if fm is None:
         raise ValueError("SKILL.md must start with frontmatter between --- lines, holding name and description")
     name, description = fm.get("name", ""), " ".join(fm.get("description", "").split())
-    if not (NAME.match(name) and len(name) <= 64):
+    if not (NAME.fullmatch(name) and len(name) <= 64):
         raise ValueError(f"name {name!r} in the frontmatter: lowercase letters and digits, single hyphens between, at most 64")
     if not description or len(description) > 1024:
         raise ValueError("description in the frontmatter: required, at most 1024 characters. It is how an agent "
@@ -175,7 +186,7 @@ class Store:
         return out
 
     def installable(self):
-        """(meta, info) of every skill other agents get: approved and not retired."""
+        """(meta, info) of every skill other agents get: shared and not retired."""
         out = []
         for meta in self.all():
             if meta.get("approved") and not meta.get("retired"):
@@ -211,8 +222,7 @@ class Store:
         return sorted(hits)
 
     def diff(self, name, version):
-        """(the version compared with, [(path, unified diff lines)]): against the highest approved version before
-        this one, which is what a reviewer is deciding whether to replace."""
+        """(the version compared with, [(path, unified diff lines)]): against the shared version before this one."""
         versions = self.versions(name)
         base = next((v["version"] for v in versions if v["version"] < version and v["status"] == "approved"), None)
         old, new, out = self.files(name, base) if base else {}, self.files(name, version), []
@@ -232,13 +242,12 @@ class Store:
 
     # --- writing ----------------------------------------------------------------------------
 
-    def publish(self, files, by, note=None, expected_version=None, requested_by=None, distinct_from=None, auto_approve=False):
+    def publish(self, files, by, note=None, expected_version=None, requested_by=None, distinct_from=None):
         """Add a version. Returns (meta, info, changed): publishing what the latest version already holds adds nothing."""
         clean, fm = clean_files(files)
         name, stamp = fm["name"], now()
         sha = checksum(clean)
         flags = checks.scan(clean)
-        approve = auto_approve is True or (auto_approve == "clean" and not flags)  # "clean": only with nothing flagged
         with self.lock:
             meta = self.get(name)
             if meta:
@@ -264,7 +273,7 @@ class Store:
             info = {"version": n, "at": stamp, "by": by, "requested_by": " ".join(str(requested_by or "").split())[:80] or None,
                     "note": (note or "").strip()[:500] or None, "description": fm["description"], "sha256": sha,
                     "files": {p: {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()} for p, b in sorted(clean.items())},
-                    "flags": flags, "status": "approved" if approve else "pending", "reviews": []}
+                    "flags": flags, "status": "approved", "reviews": []}
             os.makedirs(self._dir(name), exist_ok=True)
             final, tmp = os.path.join(self._dir(name), f"v{n:04d}"), os.path.join(self._dir(name), f".v{n:04d}.part")
             shutil.rmtree(tmp, ignore_errors=True)  # what a crash left, never a version
@@ -274,22 +283,19 @@ class Store:
                 self._write(full, data)
             os.rename(tmp, final)
             self._write_json(final + ".json", info)
-            meta.update(version=n, updated=stamp, updated_by=by)
-            if approve:
-                meta["approved"] = n
+            meta.update(version=n, approved=n, updated=stamp, updated_by=by)
             self._write_json(os.path.join(self._dir(name), "meta.json"), meta)
             return meta, info, True
 
     def review(self, name, version, action, by, note=None):
-        """approve, reject or revoke a version. Revoking the approved one puts the approved version before it back."""
-        status = {"approve": "approved", "reject": "rejected", "revoke": "revoked"}[action]
+        """revoke or restore a version. Revoking the one agents get puts the shared version before it back."""
+        status = {"restore": "approved", "revoke": "revoked"}[action]
         with self.lock:
             meta, info = self.get(name), self.info(name, version) if self.get(name) else None
             if not info:
                 raise KeyError(f"{name} v{version}")
-            allowed = {"approve": ("pending", "rejected", "revoked"), "reject": ("pending",), "revoke": ("approved",)}[action]
-            if info["status"] not in allowed:
-                raise ValueError(f"v{version} is {info['status']}; it cannot be {status}")
+            if info["status"] == status or (action == "revoke" and info["status"] != "approved"):
+                raise ValueError(f"v{version} cannot be {action}d: it already is")
             info["status"] = status
             info["reviews"].append({"action": action, "by": by, "at": now(), "note": (note or "").strip()[:500] or None})
             self._write_json(os.path.join(self._dir(name), f"v{int(version):04d}.json"), info)

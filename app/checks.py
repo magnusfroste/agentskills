@@ -1,5 +1,5 @@
-"""What a reviewer should look at in a skill. It points things out and blocks nothing: a skill that talks about
-rm -rf can be fine, and a pattern list will never catch everything. The reviewer decides."""
+"""What to look at in a skill, or in what a guest sends. It points things out and blocks nothing: a skill that talks about
+rm -rf can be fine, and a pattern list will never catch everything. The reader decides."""
 import re
 
 PATTERNS = [
